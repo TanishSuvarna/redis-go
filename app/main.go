@@ -17,6 +17,7 @@ const (
 	cmdSet cmdKind = iota
 	cmdGet
 	cmdRPush
+	cmdLRange
 )
 
 type entry struct {
@@ -27,6 +28,7 @@ type entry struct {
 type reply struct {
 	val string
 	length int
+	values []string
 	ok  bool
 }
 
@@ -35,6 +37,8 @@ type command struct {
 	key   string
 	val   string
 	values   []string
+	start  int
+    stop   int
 	ttl   time.Duration
 	reply chan reply
 }
@@ -87,8 +91,38 @@ func (s *Store) loop(cleanupInterval time.Duration) {
 			case cmdRPush:
                 lists[cmd.key] = append(lists[cmd.key], cmd.values...)
                 cmd.reply <- reply{length: len(lists[cmd.key])}
-			}
+            case cmdLRange:
+                list, ok := lists[cmd.key]
+                if !ok || len(list) == 0 {
+                    cmd.reply <- reply{values: []string{}}
+                    continue
+                }
 
+                n := len(list)
+                start, stop := cmd.start, cmd.stop
+
+                if start < 0 {
+                    start = n + start
+                }
+                if stop < 0 {
+                    stop = n + stop
+                }
+
+                if start < 0 {
+                    start = 0
+                }
+                if stop >= n {
+                    stop = n - 1
+                }
+                if start >= n || start > stop {
+                    cmd.reply <- reply{values: []string{}}
+                    continue
+                }
+                // Copy slice so subsequent appends to lists[cmd.key] cannot mutate it
+                res := make([]string, stop-start+1)
+                copy(res, list[start:stop+1])
+                cmd.reply <- reply{values: res}
+			}
 		case <-ticker.C:
 			now := time.Now()
 			for k, item := range data {
@@ -132,6 +166,19 @@ func (s *Store) RPush(key string, values ...string) int {
 	}
 	r := <-ch
 	return r.length
+}
+
+func (s *Store) LRange(key string, start int, stop int) []string {
+	ch := make(chan reply, 1)
+	s.cmds <- command{
+		kind:  cmdLRange,
+		key:   key,
+		start: start,
+		stop:  stop,
+		reply: ch,
+	}
+	r := <-ch
+	return r.values
 }
 func readLine(reader *bufio.Reader) (string, error) {
 	line, err := reader.ReadString('\n')
@@ -282,7 +329,28 @@ func handleClient(conn net.Conn, store *Store) {
         	}
         	length := store.RPush(args[1], args[2:]...)
         	_, _ = conn.Write([]byte(fmt.Sprintf(":%d\r\n", length)))
+	    case "LRANGE":
+        	if len(args) < 4 {
+        		_, _ = conn.Write([]byte("-ERR wrong number of arguments for 'lrange' command\r\n"))
+        		continue
+        	}
+        	start, err1 := strconv.Atoi(args[2])
+        	stop, err2 := strconv.Atoi(args[3])
+        	if err1 != nil || err2 != nil {
+        		_, _ = conn.Write([]byte("-ERR value is not an integer or out of range\r\n"))
+        		continue
+        	}
+
+        	items := store.LRange(args[1], start, stop)
+
+        	var sb strings.Builder
+        	sb.WriteString(fmt.Sprintf("*%d\r\n", len(items)))
+        	for _, item := range items {
+        		sb.WriteString(fmt.Sprintf("$%d\r\n%s\r\n", len(item), item))
+        	}
+        	_, _ = conn.Write([]byte(sb.String()))
 		}
+
 	}
 }
 
