@@ -8,52 +8,131 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+)
+
+type cmdKind int
+
+const (
+	cmdSet cmdKind = iota
+	cmdGet
+	cmdRPush
 )
 
 type entry struct {
 	val       string
-	expiresAt time.Time // zero value means no expiration
+	expiresAt time.Time
+}
+
+type reply struct {
+	val string
+	length int
+	ok  bool
+}
+
+type command struct {
+	kind  cmdKind
+	key   string
+	val   string
+	values   []string
+	ttl   time.Duration
+	reply chan reply
 }
 
 type Store struct {
-	mu   sync.RWMutex
-	data map[string]entry
+	cmds chan command
 }
 
-// Set stores key=val with an optional ttl (0 means no expiration).
-func (s *Store) Set(key, val string, ttl time.Duration) {
-	var expiresAt time.Time
-	if ttl > 0 {
-		expiresAt = time.Now().Add(ttl)
+func NewStore(cleanupInterval time.Duration) *Store {
+	s := &Store{
+		cmds: make(chan command),
 	}
+	go s.loop(cleanupInterval)
+	return s
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.data[key] = entry{
-		val:       val,
-		expiresAt: expiresAt,
+func (s *Store) loop(cleanupInterval time.Duration) {
+	data := make(map[string]entry)
+	lists := make(map[string][]string)
+	ticker := time.NewTicker(cleanupInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case cmd := <-s.cmds:
+			switch cmd.kind {
+			case cmdSet:
+				var expiresAt time.Time
+				if cmd.ttl > 0 {
+					expiresAt = time.Now().Add(cmd.ttl)
+				}
+				data[cmd.key] = entry{
+					val:       cmd.val,
+					expiresAt: expiresAt,
+				}
+				cmd.reply <- reply{ok: true}
+
+			case cmdGet:
+				item, ok := data[cmd.key]
+				if !ok {
+					cmd.reply <- reply{ok: false}
+					continue
+				}
+				if !item.expiresAt.IsZero() && time.Now().After(item.expiresAt) {
+					delete(data, cmd.key)
+					cmd.reply <- reply{ok: false}
+					continue
+				}
+				cmd.reply <- reply{val: item.val, ok: true}
+			case cmdRPush:
+                lists[cmd.key] = append(lists[cmd.key], cmd.values...)
+                cmd.reply <- reply{length: len(lists[cmd.key])}
+			}
+
+		case <-ticker.C:
+			now := time.Now()
+			for k, item := range data {
+				if !item.expiresAt.IsZero() && now.After(item.expiresAt) {
+					delete(data, k)
+				}
+			}
+		}
 	}
+}
+
+func (s *Store) Set(key, val string, ttl time.Duration) {
+	ch := make(chan reply, 1)
+	s.cmds <- command{
+		kind:  cmdSet,
+		key:   key,
+		val:   val,
+		ttl:   ttl,
+		reply: ch,
+	}
+	<-ch
 }
 
 func (s *Store) Get(key string) (string, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	item, ok := s.data[key]
-	if !ok {
-		return "", false
+	ch := make(chan reply, 1)
+	s.cmds <- command{
+		kind:  cmdGet,
+		key:   key,
+		reply: ch,
 	}
-
-	// Lazy expiration check: treat expired keys as missing
-	if !item.expiresAt.IsZero() && time.Now().After(item.expiresAt) {
-		return "", false
-	}
-
-	return item.val, true
+	r := <-ch
+	return r.val, r.ok
 }
-
+func (s *Store) RPush(key string, values ...string) int {
+	ch := make(chan reply, 1)
+	s.cmds <- command{
+		kind:   cmdRPush,
+		key:    key,
+		values: values,
+		reply:  ch,
+	}
+	r := <-ch
+	return r.length
+}
 func readLine(reader *bufio.Reader) (string, error) {
 	line, err := reader.ReadString('\n')
 	if err != nil {
@@ -110,14 +189,11 @@ func parseCommand(reader *bufio.Reader) ([]string, error) {
 	return args, nil
 }
 
-// parseSetTTL parses optional EX <seconds> or PX <milliseconds> from SET args.
 func parseSetTTL(args []string) (time.Duration, error) {
 	var ttl time.Duration
 
-	// args[0] = SET, args[1] = key, args[2] = value; options start at index 3
 	for i := 3; i < len(args); i++ {
-		opt := strings.ToUpper(args[i])
-		switch opt {
+		switch strings.ToUpper(args[i]) {
 		case "EX":
 			if i+1 >= len(args) {
 				return 0, fmt.Errorf("syntax error")
@@ -127,7 +203,7 @@ func parseSetTTL(args []string) (time.Duration, error) {
 				return 0, fmt.Errorf("invalid expire time in SET command")
 			}
 			ttl = time.Duration(sec) * time.Second
-			i++ // skip the numeric argument we just consumed
+			i++
 
 		case "PX":
 			if i+1 >= len(args) {
@@ -138,7 +214,7 @@ func parseSetTTL(args []string) (time.Duration, error) {
 				return 0, fmt.Errorf("invalid expire time in SET command")
 			}
 			ttl = time.Duration(ms) * time.Millisecond
-			i++ // skip the numeric argument we just consumed
+			i++
 
 		default:
 			return 0, fmt.Errorf("syntax error")
@@ -199,6 +275,13 @@ func handleClient(conn net.Conn, store *Store) {
 			} else {
 				_, _ = conn.Write([]byte(fmt.Sprintf("$%d\r\n%s\r\n", len(val), val)))
 			}
+        case "RPUSH":
+        	if len(args) < 3 {
+        		_, _ = conn.Write([]byte("-ERR wrong number of arguments for 'rpush' command\r\n"))
+        		continue
+        	}
+        	length := store.RPush(args[1], args[2:]...)
+        	_, _ = conn.Write([]byte(fmt.Sprintf(":%d\r\n", length)))
 		}
 	}
 }
@@ -211,9 +294,8 @@ func main() {
 	}
 	defer l.Close()
 
-	store := &Store{
-		data: make(map[string]entry),
-	}
+	// Starts the single store goroutine + 100ms expiry sweep
+	store := NewStore(100 * time.Millisecond)
 
 	for {
 		conn, err := l.Accept()
