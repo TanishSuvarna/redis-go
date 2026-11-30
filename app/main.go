@@ -18,8 +18,10 @@ const (
 	cmdGet
 	cmdRPush
 	cmdLRange
+	cmdLPush
+	cmdLLen
+	cmdLPop
 )
-
 type entry struct {
 	val       string
 	expiresAt time.Time
@@ -39,6 +41,7 @@ type command struct {
 	values   []string
 	start  int
     stop   int
+    count  int
 	ttl   time.Duration
 	reply chan reply
 }
@@ -118,10 +121,43 @@ func (s *Store) loop(cleanupInterval time.Duration) {
                     cmd.reply <- reply{values: []string{}}
                     continue
                 }
-                // Copy slice so subsequent appends to lists[cmd.key] cannot mutate it
                 res := make([]string, stop-start+1)
                 copy(res, list[start:stop+1])
                 cmd.reply <- reply{values: res}
+            case cmdLPush:
+            	prefix := make([]string, len(cmd.values))
+            	for i, v := range cmd.values {
+            		prefix[len(cmd.values)-1-i] = v
+            	}
+            	lists[cmd.key] = append(prefix, lists[cmd.key]...)
+            	cmd.reply <- reply{length: len(lists[cmd.key])}
+
+            case cmdLLen:
+            	cmd.reply <- reply{length: len(lists[cmd.key])}
+
+            case cmdLPop:
+            	list, ok := lists[cmd.key]
+            	if !ok || len(list) == 0 || cmd.count <= 0 {
+            		cmd.reply <- reply{values: []string{}, ok: false}
+            		continue
+            	}
+
+            	popCount := cmd.count
+            	if popCount > len(list) {
+            		popCount = len(list)
+            	}
+
+            	popped := make([]string, popCount)
+            	copy(popped, list[:popCount])
+
+            	remaining := list[popCount:]
+            	if len(remaining) == 0 {
+            		delete(lists, cmd.key)
+            	} else {
+            		lists[cmd.key] = remaining
+            	}
+
+            	cmd.reply <- reply{values: popped, ok: true}
 			}
 		case <-ticker.C:
 			now := time.Now()
@@ -179,6 +215,42 @@ func (s *Store) LRange(key string, start int, stop int) []string {
 	}
 	r := <-ch
 	return r.values
+}
+
+
+func (s *Store) LPush(key string, values ...string) int {
+	ch := make(chan reply, 1)
+	s.cmds <- command{
+		kind:   cmdLPush,
+		key:    key,
+		values: values,
+		reply:  ch,
+	}
+	r := <-ch
+	return r.length
+}
+
+func (s *Store) LLen(key string) int {
+	ch := make(chan reply, 1)
+	s.cmds <- command{
+		kind:  cmdLLen,
+		key:   key,
+		reply: ch,
+	}
+	r := <-ch
+	return r.length
+}
+
+func (s *Store) LPop(key string, count int) ([]string, bool) {
+	ch := make(chan reply, 1)
+	s.cmds <- command{
+		kind:  cmdLPop,
+		key:   key,
+		count: count,
+		reply: ch,
+	}
+	r := <-ch
+	return r.values, r.ok
 }
 func readLine(reader *bufio.Reader) (string, error) {
 	line, err := reader.ReadString('\n')
@@ -343,6 +415,54 @@ func handleClient(conn net.Conn, store *Store) {
 
         	items := store.LRange(args[1], start, stop)
 
+        	var sb strings.Builder
+        	sb.WriteString(fmt.Sprintf("*%d\r\n", len(items)))
+        	for _, item := range items {
+        		sb.WriteString(fmt.Sprintf("$%d\r\n%s\r\n", len(item), item))
+        	}
+        	_, _ = conn.Write([]byte(sb.String()))
+
+        case "LPUSH":
+        	if len(args) < 3 {
+        		_, _ = conn.Write([]byte("-ERR wrong number of arguments for 'lpush' command\r\n"))
+        		continue
+        	}
+        	newLen := store.LPush(args[1], args[2:]...)
+        	_, _ = conn.Write([]byte(fmt.Sprintf(":%d\r\n", newLen)))
+
+        case "LLEN":
+        	if len(args) < 2 {
+        		_, _ = conn.Write([]byte("-ERR wrong number of arguments for 'llen' command\r\n"))
+        		continue
+        	}
+        	length := store.LLen(args[1])
+        	_, _ = conn.Write([]byte(fmt.Sprintf(":%d\r\n", length)))
+
+        case "LPOP":
+        	if len(args) < 2 || len(args) > 3 {
+        		_, _ = conn.Write([]byte("-ERR wrong number of arguments for 'lpop' command\r\n"))
+        		continue
+        	}
+
+        	// Single-element pop: LPOP <key>
+        	if len(args) == 2 {
+        		items, ok := store.LPop(args[1], 1)
+        		if !ok || len(items) == 0 {
+        			_, _ = conn.Write([]byte("$-1\r\n"))
+        		} else {
+        			val := items[0]
+        			_, _ = conn.Write([]byte(fmt.Sprintf("$%d\r\n%s\r\n", len(val), val)))
+        		}
+        		continue
+        	}
+
+        	// Multi-element pop: LPOP <key> <count>
+        	count, err := strconv.Atoi(args[2])
+        	if err != nil || count < 0 {
+        		_, _ = conn.Write([]byte("-ERR value is out of range, must be positive\r\n"))
+        		continue
+        	}
+        	items, _ := store.LPop(args[1], count)
         	var sb strings.Builder
         	sb.WriteString(fmt.Sprintf("*%d\r\n", len(items)))
         	for _, item := range items {
