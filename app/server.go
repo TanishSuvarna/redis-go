@@ -33,7 +33,7 @@ func executeCommand(w io.Writer, store *Store, args []string) {
 	name := strings.ToLower(args[0])
 	switch name {
 	case "ping":
-		_, _ = io.WriteString(w, "+PONG\r\n")
+		writeSimpleString(w, "PONG")
 	case "echo":
 		if len(args) >= 2 {
 			writeBulkString(w, args[1])
@@ -50,6 +50,12 @@ func executeCommand(w io.Writer, store *Store, args []string) {
 		} else {
 			_, _ = io.WriteString(w, "$-1\r\n")
 		}
+	case "type":
+		if len(args) != 2 {
+			writeArgumentError(w, name)
+			return
+		}
+		writeSimpleString(w, store.Type(args[1]))
 	case "rpush":
 		if len(args) < 3 {
 			writeArgumentError(w, name)
@@ -88,7 +94,7 @@ func handleSet(w io.Writer, store *Store, args []string) {
 		return
 	}
 	store.Set(args[1], args[2], ttl)
-	_, _ = io.WriteString(w, "+OK\r\n")
+	writeSimpleString(w, "OK")
 }
 
 func handleLRange(w io.Writer, store *Store, args []string) {

@@ -64,6 +64,10 @@ func parseCommand(reader *bufio.Reader) ([]string, error) {
 	return args, nil
 }
 
+func writeSimpleString(w io.Writer, value string) {
+	_, _ = io.WriteString(w, "+"+value+"\r\n")
+}
+
 func writeBulkString(w io.Writer, value string) {
 	_, _ = fmt.Fprintf(w, "$%d\r\n%s\r\n", len(value), value)
 }

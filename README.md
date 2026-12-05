@@ -1,8 +1,6 @@
-[![CodeCrafters progress](https://backend.codecrafters.io/progress/redis/0f3bed6c-5cd4-4fff-9a91-87a412a78d4b)](https://app.codecrafters.io/users/TanishSuvarna?r=2qF)
-
 # Redis in Go
 
-An in-memory Redis server for the [CodeCrafters Build Your Own Redis challenge](https://codecrafters.io/challenges/redis). It listens on TCP port `6379` and handles each connection in its own goroutine.
+An in-memory Redis server written in Go. It listens on TCP port `6379` and handles each connection in its own goroutine.
 
 ## Run locally
 
@@ -12,7 +10,7 @@ Use the Go version in [go.mod](go.mod).
 go run ./app
 ```
 
-The repository also provides `./your_program.sh` for a Unix shell. Run `codecrafters submit` when you want to submit your implementation to CodeCrafters.
+You can also run `./your_program.sh` from a Unix shell.
 
 ## Implemented commands
 
@@ -20,6 +18,7 @@ The repository also provides `./your_program.sh` for a Unix shell. Run `codecraf
 | --- | --- |
 | Connection | `PING`, `ECHO` |
 | Strings | `SET` with optional `EX` or `PX`, `GET` |
+| Key inspection | `TYPE` returns `string` or `none` in the current stage. |
 | Lists | `LPUSH`, `RPUSH`, `LRANGE`, `LLEN`, `LPOP` with optional count |
 | Blocking list reads | `BLPOP` with one or more keys and a timeout in seconds. Zero waits indefinitely. |
 
@@ -52,6 +51,7 @@ classDiagram
         cmds chan command
         +Set()
         +Get()
+        +Type()
         +LPush()
         +RPush()
         +LRange()

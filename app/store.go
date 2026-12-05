@@ -10,6 +10,7 @@ type cmdKind int
 const (
 	cmdSet cmdKind = iota
 	cmdGet
+	cmdType
 	cmdRPush
 	cmdLRange
 	cmdLPush
@@ -90,16 +91,10 @@ func (s *storeState) execute(cmd command) {
 		s.strings[cmd.key] = item
 		cmd.reply <- reply{ok: true}
 	case cmdGet:
-		item, ok := s.strings[cmd.key]
-		if ok && item.expired(time.Now()) {
-			delete(s.strings, cmd.key)
-			ok = false
-		}
-		if !ok {
-			cmd.reply <- reply{}
-			return
-		}
-		cmd.reply <- reply{val: item.val, ok: true}
+		item, ok := s.liveString(cmd.key)
+		cmd.reply <- reply{val: item.val, ok: ok}
+	case cmdType:
+		cmd.reply <- reply{val: s.keyType(cmd.key)}
 	case cmdRPush:
 		s.lists[cmd.key] = append(s.lists[cmd.key], cmd.values...)
 		s.finishPush(cmd)
@@ -124,6 +119,22 @@ func (s *storeState) execute(cmd command) {
 
 func (item entry) expired(now time.Time) bool {
 	return !item.expiresAt.IsZero() && now.After(item.expiresAt)
+}
+
+func (s *storeState) liveString(key string) (entry, bool) {
+	item, ok := s.strings[key]
+	if ok && item.expired(time.Now()) {
+		delete(s.strings, key)
+		return entry{}, false
+	}
+	return item, ok
+}
+
+func (s *storeState) keyType(key string) string {
+	if _, ok := s.liveString(key); ok {
+		return "string"
+	}
+	return "none"
 }
 
 func (s *storeState) expireStrings(now time.Time) {
@@ -220,6 +231,10 @@ func (s *Store) Set(key, val string, ttl time.Duration) {
 func (s *Store) Get(key string) (string, bool) {
 	r := s.request(command{kind: cmdGet, key: key})
 	return r.val, r.ok
+}
+
+func (s *Store) Type(key string) string {
+	return s.request(command{kind: cmdType, key: key}).val
 }
 
 func (s *Store) RPush(key string, values ...string) int {
