@@ -1,0 +1,264 @@
+package main
+
+import (
+	"slices"
+	"time"
+)
+
+type cmdKind int
+
+const (
+	cmdSet cmdKind = iota
+	cmdGet
+	cmdRPush
+	cmdLRange
+	cmdLPush
+	cmdLLen
+	cmdLPop
+	cmdBLPop
+	cmdBLPopTimeout
+)
+
+type entry struct {
+	val       string
+	expiresAt time.Time
+}
+
+type reply struct {
+	val    string
+	length int
+	values []string
+	ok     bool
+}
+
+type command struct {
+	kind   cmdKind
+	key    string
+	val    string
+	values []string
+	keys   []string
+	start  int
+	stop   int
+	count  int
+	ttl    time.Duration
+	reply  chan reply
+}
+
+// Store serializes access to the in-memory data through its command channel.
+type Store struct {
+	cmds chan command
+}
+
+// Only Store.loop accesses this state.
+type storeState struct {
+	strings map[string]entry
+	lists   map[string][]string
+	blocked []command
+}
+
+func NewStore(cleanupInterval time.Duration) *Store {
+	s := &Store{cmds: make(chan command)}
+	go s.loop(cleanupInterval)
+	return s
+}
+
+func (s *Store) loop(cleanupInterval time.Duration) {
+	state := storeState{
+		strings: make(map[string]entry),
+		lists:   make(map[string][]string),
+	}
+	ticker := time.NewTicker(cleanupInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case cmd := <-s.cmds:
+			state.execute(cmd)
+		case <-ticker.C:
+			state.expireStrings(time.Now())
+		}
+	}
+}
+
+func (s *storeState) execute(cmd command) {
+	switch cmd.kind {
+	case cmdSet:
+		item := entry{val: cmd.val}
+		if cmd.ttl > 0 {
+			item.expiresAt = time.Now().Add(cmd.ttl)
+		}
+		s.strings[cmd.key] = item
+		cmd.reply <- reply{ok: true}
+	case cmdGet:
+		item, ok := s.strings[cmd.key]
+		if ok && item.expired(time.Now()) {
+			delete(s.strings, cmd.key)
+			ok = false
+		}
+		if !ok {
+			cmd.reply <- reply{}
+			return
+		}
+		cmd.reply <- reply{val: item.val, ok: true}
+	case cmdRPush:
+		s.lists[cmd.key] = append(s.lists[cmd.key], cmd.values...)
+		s.finishPush(cmd)
+	case cmdLPush:
+		prefix := slices.Clone(cmd.values)
+		slices.Reverse(prefix)
+		s.lists[cmd.key] = append(prefix, s.lists[cmd.key]...)
+		s.finishPush(cmd)
+	case cmdLRange:
+		cmd.reply <- reply{values: listRange(s.lists[cmd.key], cmd.start, cmd.stop)}
+	case cmdLLen:
+		cmd.reply <- reply{length: len(s.lists[cmd.key])}
+	case cmdLPop:
+		values := s.popList(cmd.key, cmd.count)
+		cmd.reply <- reply{values: values, ok: len(values) > 0}
+	case cmdBLPop:
+		s.blockingPop(cmd)
+	case cmdBLPopTimeout:
+		s.expireListWaiter(cmd.reply)
+	}
+}
+
+func (item entry) expired(now time.Time) bool {
+	return !item.expiresAt.IsZero() && now.After(item.expiresAt)
+}
+
+func (s *storeState) expireStrings(now time.Time) {
+	for key, item := range s.strings {
+		if item.expired(now) {
+			delete(s.strings, key)
+		}
+	}
+}
+
+func listRange(list []string, start, stop int) []string {
+	size := len(list)
+	if start < 0 {
+		start += size
+	}
+	if stop < 0 {
+		stop += size
+	}
+	start = max(start, 0)
+	stop = min(stop, size-1)
+	if start > stop {
+		return []string{}
+	}
+	// The client receives a copy because the store can mutate the list later.
+	return slices.Clone(list[start : stop+1])
+}
+
+func (s *storeState) popList(key string, count int) []string {
+	list := s.lists[key]
+	count = min(count, len(list))
+	if count <= 0 {
+		return []string{}
+	}
+
+	values := slices.Clone(list[:count])
+	clear(list[:count])
+	if count == len(list) {
+		delete(s.lists, key)
+	} else {
+		s.lists[key] = list[count:]
+	}
+	return values
+}
+
+func (s *storeState) blockingPop(cmd command) {
+	for _, key := range cmd.keys {
+		if len(s.lists[key]) > 0 {
+			s.replyWithListHead(key, cmd.reply)
+			return
+		}
+	}
+	// Keep the list check and queue registration in the same store turn.
+	s.blocked = append(s.blocked, cmd)
+}
+
+func (s *storeState) finishPush(cmd command) {
+	// Report the length before any blocked clients consume the pushed items.
+	cmd.reply <- reply{length: len(s.lists[cmd.key])}
+	s.blocked = slices.DeleteFunc(s.blocked, func(waiter command) bool {
+		if len(s.lists[cmd.key]) == 0 || !slices.Contains(waiter.keys, cmd.key) {
+			return false
+		}
+		s.replyWithListHead(cmd.key, waiter.reply)
+		return true
+	})
+}
+
+func (s *storeState) replyWithListHead(key string, result chan<- reply) {
+	value := s.popList(key, 1)[0]
+	result <- reply{values: []string{key, value}}
+}
+
+func (s *storeState) expireListWaiter(result chan reply) {
+	// A missing waiter has already received its result from a push or immediate pop.
+	index := slices.IndexFunc(s.blocked, func(waiter command) bool {
+		return waiter.reply == result
+	})
+	if index >= 0 {
+		s.blocked = slices.Delete(s.blocked, index, index+1)
+		result <- reply{}
+	}
+}
+
+func (s *Store) request(cmd command) reply {
+	cmd.reply = make(chan reply, 1)
+	s.cmds <- cmd
+	return <-cmd.reply
+}
+
+func (s *Store) Set(key, val string, ttl time.Duration) {
+	s.request(command{kind: cmdSet, key: key, val: val, ttl: ttl})
+}
+
+func (s *Store) Get(key string) (string, bool) {
+	r := s.request(command{kind: cmdGet, key: key})
+	return r.val, r.ok
+}
+
+func (s *Store) RPush(key string, values ...string) int {
+	return s.request(command{kind: cmdRPush, key: key, values: values}).length
+}
+
+func (s *Store) LPush(key string, values ...string) int {
+	return s.request(command{kind: cmdLPush, key: key, values: values}).length
+}
+
+func (s *Store) LRange(key string, start, stop int) []string {
+	return s.request(command{kind: cmdLRange, key: key, start: start, stop: stop}).values
+}
+
+func (s *Store) LLen(key string) int {
+	return s.request(command{kind: cmdLLen, key: key}).length
+}
+
+func (s *Store) LPop(key string, count int) ([]string, bool) {
+	r := s.request(command{kind: cmdLPop, key: key, count: count})
+	return r.values, r.ok
+}
+
+func (s *Store) BLPop(keys []string, timeout time.Duration) []string {
+	result := make(chan reply, 1)
+	s.cmds <- command{kind: cmdBLPop, keys: keys, reply: result}
+	if timeout == 0 {
+		return (<-result).values
+	}
+
+	// Only this client's handler waits on the timer. The store keeps serving
+	// other clients and decides which event resolves the waiting request.
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-result:
+		return r.values
+	case <-timer.C:
+		s.cmds <- command{kind: cmdBLPopTimeout, reply: result}
+	}
+	return (<-result).values
+}

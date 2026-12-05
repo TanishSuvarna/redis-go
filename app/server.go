@@ -1,0 +1,183 @@
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func handleClient(conn net.Conn, store *Store) {
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+
+	for {
+		args, err := parseCommand(reader)
+		if err != nil {
+			if err != io.EOF {
+				fmt.Println("Parse error:", err)
+			}
+			return
+		}
+		if len(args) > 0 {
+			executeCommand(conn, store, args)
+		}
+	}
+}
+
+func executeCommand(w io.Writer, store *Store, args []string) {
+	name := strings.ToLower(args[0])
+	switch name {
+	case "ping":
+		_, _ = io.WriteString(w, "+PONG\r\n")
+	case "echo":
+		if len(args) >= 2 {
+			writeBulkString(w, args[1])
+		}
+	case "set":
+		handleSet(w, store, args)
+	case "get":
+		if len(args) < 2 {
+			writeArgumentError(w, name)
+			return
+		}
+		if value, ok := store.Get(args[1]); ok {
+			writeBulkString(w, value)
+		} else {
+			_, _ = io.WriteString(w, "$-1\r\n")
+		}
+	case "rpush":
+		if len(args) < 3 {
+			writeArgumentError(w, name)
+			return
+		}
+		writeInteger(w, store.RPush(args[1], args[2:]...))
+	case "lpush":
+		if len(args) < 3 {
+			writeArgumentError(w, name)
+			return
+		}
+		writeInteger(w, store.LPush(args[1], args[2:]...))
+	case "lrange":
+		handleLRange(w, store, args)
+	case "llen":
+		if len(args) < 2 {
+			writeArgumentError(w, name)
+			return
+		}
+		writeInteger(w, store.LLen(args[1]))
+	case "lpop":
+		handleLPop(w, store, args)
+	case "blpop":
+		handleBLPop(w, store, args)
+	}
+}
+
+func handleSet(w io.Writer, store *Store, args []string) {
+	if len(args) < 3 {
+		writeArgumentError(w, "set")
+		return
+	}
+	ttl, err := parseSetTTL(args)
+	if err != nil {
+		writeError(w, err.Error())
+		return
+	}
+	store.Set(args[1], args[2], ttl)
+	_, _ = io.WriteString(w, "+OK\r\n")
+}
+
+func handleLRange(w io.Writer, store *Store, args []string) {
+	if len(args) < 4 {
+		writeArgumentError(w, "lrange")
+		return
+	}
+	start, startErr := strconv.Atoi(args[2])
+	stop, stopErr := strconv.Atoi(args[3])
+	if startErr != nil || stopErr != nil {
+		writeError(w, "value is not an integer or out of range")
+		return
+	}
+	writeArray(w, store.LRange(args[1], start, stop))
+}
+
+func handleLPop(w io.Writer, store *Store, args []string) {
+	switch len(args) {
+	case 2:
+		items, ok := store.LPop(args[1], 1)
+		if !ok {
+			_, _ = io.WriteString(w, "$-1\r\n")
+			return
+		}
+		writeBulkString(w, items[0])
+	case 3:
+		count, err := strconv.Atoi(args[2])
+		if err != nil || count < 0 {
+			writeError(w, "value is out of range, must be positive")
+			return
+		}
+		items, _ := store.LPop(args[1], count)
+		writeArray(w, items)
+	default:
+		writeArgumentError(w, "lpop")
+	}
+}
+
+func handleBLPop(w io.Writer, store *Store, args []string) {
+	if len(args) < 3 {
+		writeArgumentError(w, "blpop")
+		return
+	}
+	seconds, err := strconv.ParseFloat(args[len(args)-1], 64)
+	nanoseconds := math.Ceil(seconds * float64(time.Second))
+	if err != nil || math.IsNaN(seconds) || seconds < 0 || nanoseconds >= float64(math.MaxInt64) {
+		writeError(w, "invalid BLPOP timeout")
+		return
+	}
+	items := store.BLPop(args[1:len(args)-1], time.Duration(nanoseconds))
+	if items == nil {
+		// RESP2 represents a timed-out BLPOP as a null array.
+		_, _ = io.WriteString(w, "*-1\r\n")
+		return
+	}
+	writeArray(w, items)
+}
+
+func parseSetTTL(args []string) (time.Duration, error) {
+	var ttl time.Duration
+
+	for i := 3; i < len(args); i++ {
+		switch strings.ToUpper(args[i]) {
+		case "EX":
+			if i+1 >= len(args) {
+				return 0, fmt.Errorf("syntax error")
+			}
+			sec, err := strconv.Atoi(args[i+1])
+			if err != nil || sec <= 0 {
+				return 0, fmt.Errorf("invalid expire time in SET command")
+			}
+			ttl = time.Duration(sec) * time.Second
+			i++
+
+		case "PX":
+			if i+1 >= len(args) {
+				return 0, fmt.Errorf("syntax error")
+			}
+			ms, err := strconv.Atoi(args[i+1])
+			if err != nil || ms <= 0 {
+				return 0, fmt.Errorf("invalid expire time in SET command")
+			}
+			ttl = time.Duration(ms) * time.Millisecond
+			i++
+
+		default:
+			return 0, fmt.Errorf("syntax error")
+		}
+	}
+
+	return ttl, nil
+}
