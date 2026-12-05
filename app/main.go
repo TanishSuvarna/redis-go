@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ const (
 	cmdLPush
 	cmdLLen
 	cmdLPop
+	cmdBLPop
 )
 type entry struct {
 	val       string
@@ -39,6 +41,7 @@ type command struct {
 	key   string
 	val   string
 	values   []string
+	keys []string
 	start  int
     stop   int
     count  int
@@ -61,6 +64,7 @@ func NewStore(cleanupInterval time.Duration) *Store {
 func (s *Store) loop(cleanupInterval time.Duration) {
 	data := make(map[string]entry)
 	lists := make(map[string][]string)
+	var blocked []command
 	ticker := time.NewTicker(cleanupInterval)
 	defer ticker.Stop()
 
@@ -92,8 +96,9 @@ func (s *Store) loop(cleanupInterval time.Duration) {
 				}
 				cmd.reply <- reply{val: item.val, ok: true}
 			case cmdRPush:
-                lists[cmd.key] = append(lists[cmd.key], cmd.values...)
-                cmd.reply <- reply{length: len(lists[cmd.key])}
+				lists[cmd.key] = append(lists[cmd.key], cmd.values...)
+				cmd.reply <- reply{length: len(lists[cmd.key])}
+				blocked = serveBlockedListPops(lists, cmd.key, blocked)
             case cmdLRange:
                 list, ok := lists[cmd.key]
                 if !ok || len(list) == 0 {
@@ -124,13 +129,14 @@ func (s *Store) loop(cleanupInterval time.Duration) {
                 res := make([]string, stop-start+1)
                 copy(res, list[start:stop+1])
                 cmd.reply <- reply{values: res}
-            case cmdLPush:
-            	prefix := make([]string, len(cmd.values))
-            	for i, v := range cmd.values {
-            		prefix[len(cmd.values)-1-i] = v
-            	}
-            	lists[cmd.key] = append(prefix, lists[cmd.key]...)
-            	cmd.reply <- reply{length: len(lists[cmd.key])}
+			case cmdLPush:
+				prefix := make([]string, len(cmd.values))
+				for i, value := range cmd.values {
+					prefix[len(cmd.values)-1-i] = value
+				}
+				lists[cmd.key] = append(prefix, lists[cmd.key]...)
+				cmd.reply <- reply{length: len(lists[cmd.key])}
+				blocked = serveBlockedListPops(lists, cmd.key, blocked)
 
             case cmdLLen:
             	cmd.reply <- reply{length: len(lists[cmd.key])}
@@ -158,6 +164,18 @@ func (s *Store) loop(cleanupInterval time.Duration) {
             	}
 
             	cmd.reply <- reply{values: popped, ok: true}
+			case cmdBLPop:
+				// Try each key in the order the client supplied it.
+				index := slices.IndexFunc(cmd.keys, func(key string) bool {
+					return len(lists[key]) > 0
+				})
+				if index >= 0 {
+					cmd.reply <- popListHead(lists, cmd.keys[index])
+					continue
+				}
+				// Register inside the store loop so a push cannot slip between
+				// checking the lists and adding this client to the wait queue.
+				blocked = append(blocked, cmd)
 			}
 		case <-ticker.C:
 			now := time.Now()
@@ -168,6 +186,37 @@ func (s *Store) loop(cleanupInterval time.Duration) {
 			}
 		}
 	}
+}
+
+// Push commands call this after replying with the list length. Serve matching
+// BLPOP clients in arrival order and return the requests still waiting.
+func serveBlockedListPops(lists map[string][]string, key string, blocked []command) []command {
+	return slices.DeleteFunc(blocked, func(waiter command) bool {
+		if len(lists[key]) == 0 || !slices.Contains(waiter.keys, key) {
+			return false
+		}
+		waiter.reply <- popListHead(lists, key)
+		return true
+	})
+}
+
+func popListHead(lists map[string][]string, key string) reply {
+	list := lists[key]
+	value := list[0]
+	if len(list) == 1 {
+		delete(lists, key)
+	} else {
+		list[0] = ""
+		lists[key] = list[1:]
+	}
+	return reply{values: []string{key, value}}
+}
+
+func (s *Store) BLPop(keys []string) []string {
+	result := make(chan reply, 1)
+	s.cmds <- command{kind: cmdBLPop, keys: keys, reply: result}
+	// Only this client's handler waits. The store can still process other clients.
+	return (<-result).values
 }
 
 func (s *Store) Set(key, val string, ttl time.Duration) {
@@ -437,6 +486,21 @@ func handleClient(conn net.Conn, store *Store) {
         	}
         	length := store.LLen(args[1])
         	_, _ = conn.Write([]byte(fmt.Sprintf(":%d\r\n", length)))
+
+		case "BLPOP":
+			if len(args) < 3 {
+				_, _ = conn.Write([]byte("-ERR wrong number of arguments for 'blpop' command\r\n"))
+				continue
+			}
+			// This stage uses a zero timeout, which means wait indefinitely.
+			timeout, err := strconv.ParseFloat(args[len(args)-1], 64)
+			if err != nil || timeout != 0 {
+				_, _ = conn.Write([]byte("-ERR this BLPOP stage supports only a zero timeout\r\n"))
+				continue
+			}
+			items := store.BLPop(args[1 : len(args)-1])
+			_, _ = fmt.Fprintf(conn, "*2\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
+				len(items[0]), items[0], len(items[1]), items[1])
 
         case "LPOP":
         	if len(args) < 2 || len(args) > 3 {
