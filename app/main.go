@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -23,6 +24,7 @@ const (
 	cmdLLen
 	cmdLPop
 	cmdBLPop
+	cmdBLPopTimeout
 )
 type entry struct {
 	val       string
@@ -176,6 +178,16 @@ func (s *Store) loop(cleanupInterval time.Duration) {
 				// Register inside the store loop so a push cannot slip between
 				// checking the lists and adding this client to the wait queue.
 				blocked = append(blocked, cmd)
+			case cmdBLPopTimeout:
+				// Each request has its own reply channel. A push may already
+				// have removed this request and sent a result.
+				index := slices.IndexFunc(blocked, func(waiter command) bool {
+					return waiter.reply == cmd.reply
+				})
+				if index >= 0 {
+					blocked = slices.Delete(blocked, index, index+1)
+					cmd.reply <- reply{}
+				}
 			}
 		case <-ticker.C:
 			now := time.Now()
@@ -212,10 +224,23 @@ func popListHead(lists map[string][]string, key string) reply {
 	return reply{values: []string{key, value}}
 }
 
-func (s *Store) BLPop(keys []string) []string {
+func (s *Store) BLPop(keys []string, timeout time.Duration) []string {
 	result := make(chan reply, 1)
 	s.cmds <- command{kind: cmdBLPop, keys: keys, reply: result}
-	// Only this client's handler waits. The store can still process other clients.
+	if timeout == 0 {
+		return (<-result).values
+	}
+
+	// Only this client's handler waits on the timer. The store keeps serving
+	// other clients and decides which event resolves the waiting request.
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-result:
+		return r.values
+	case <-timer.C:
+		s.cmds <- command{kind: cmdBLPopTimeout, reply: result}
+	}
 	return (<-result).values
 }
 
@@ -492,13 +517,18 @@ func handleClient(conn net.Conn, store *Store) {
 				_, _ = conn.Write([]byte("-ERR wrong number of arguments for 'blpop' command\r\n"))
 				continue
 			}
-			// This stage uses a zero timeout, which means wait indefinitely.
-			timeout, err := strconv.ParseFloat(args[len(args)-1], 64)
-			if err != nil || timeout != 0 {
-				_, _ = conn.Write([]byte("-ERR this BLPOP stage supports only a zero timeout\r\n"))
+			seconds, err := strconv.ParseFloat(args[len(args)-1], 64)
+			nanoseconds := math.Ceil(seconds * float64(time.Second))
+			if err != nil || math.IsNaN(seconds) || seconds < 0 || nanoseconds >= float64(math.MaxInt64) {
+				_, _ = conn.Write([]byte("-ERR invalid BLPOP timeout\r\n"))
 				continue
 			}
-			items := store.BLPop(args[1 : len(args)-1])
+			items := store.BLPop(args[1:len(args)-1], time.Duration(nanoseconds))
+			if items == nil {
+				// RESP2 represents a timed-out BLPOP as a null array.
+				_, _ = conn.Write([]byte("*-1\r\n"))
+				continue
+			}
 			_, _ = fmt.Fprintf(conn, "*2\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
 				len(items[0]), items[0], len(items[1]), items[1])
 
