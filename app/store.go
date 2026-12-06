@@ -16,6 +16,7 @@ const (
 	cmdXAdd
 	cmdXRange
 	cmdXRead
+	cmdXReadTimeout
 	cmdRPush
 	cmdLRange
 	cmdLPush
@@ -54,6 +55,7 @@ type command struct {
 	startID streamID
 	endID   streamID
 	cursors []streamCursor
+	block   bool
 	values  []string
 	keys    []string
 	start   int
@@ -70,10 +72,11 @@ type Store struct {
 
 // Only Store.loop accesses this state.
 type storeState struct {
-	strings map[string]entry
-	lists   map[string][]string
-	streams map[string][]streamEntry
-	blocked []command
+	strings       map[string]entry
+	lists         map[string][]string
+	streams       map[string][]streamEntry
+	blocked       []command
+	streamWaiters []command
 }
 
 func NewStore(cleanupInterval time.Duration) *Store {
@@ -117,11 +120,22 @@ func (s *storeState) execute(cmd command) {
 	case cmdType:
 		cmd.reply <- reply{val: s.keyType(cmd.key)}
 	case cmdXAdd:
-		cmd.reply <- s.appendStream(cmd)
+		result := s.appendStream(cmd)
+		cmd.reply <- result
+		if result.err == "" {
+			s.wakeStreamReaders(cmd.key)
+		}
 	case cmdXRange:
 		cmd.reply <- s.readStreamRange(cmd.key, cmd.startID, cmd.endID, false)
 	case cmdXRead:
-		cmd.reply <- s.readStreams(cmd.cursors)
+		result := s.readStreams(cmd.cursors)
+		if cmd.block && result.err == "" && len(result.streams) == 0 {
+			s.streamWaiters = append(s.streamWaiters, cmd)
+		} else {
+			cmd.reply <- result
+		}
+	case cmdXReadTimeout:
+		s.streamWaiters = expireWaiter(s.streamWaiters, cmd.reply)
 	case cmdRPush:
 		s.lists[cmd.key] = append(s.lists[cmd.key], cmd.values...)
 		s.finishPush(cmd)
@@ -140,7 +154,7 @@ func (s *storeState) execute(cmd command) {
 	case cmdBLPop:
 		s.blockingPop(cmd)
 	case cmdBLPopTimeout:
-		s.expireListWaiter(cmd.reply)
+		s.blocked = expireWaiter(s.blocked, cmd.reply)
 	}
 }
 
@@ -242,6 +256,23 @@ func (s *storeState) readStreams(cursors []streamCursor) reply {
 	return reply{streams: streams}
 }
 
+func (s *storeState) wakeStreamReaders(key string) {
+	s.streamWaiters = slices.DeleteFunc(s.streamWaiters, func(waiter command) bool {
+		watchesKey := slices.ContainsFunc(waiter.cursors, func(cursor streamCursor) bool {
+			return cursor.key == key
+		})
+		if !watchesKey {
+			return false
+		}
+		result := s.readStreams(waiter.cursors)
+		if result.err == "" && len(result.streams) == 0 {
+			return false
+		}
+		waiter.reply <- result
+		return true
+	})
+}
+
 func (s *storeState) expireStrings(now time.Time) {
 	for key, item := range s.strings {
 		if item.expired(now) {
@@ -312,15 +343,16 @@ func (s *storeState) replyWithListHead(key string, result chan<- reply) {
 	result <- reply{values: []string{key, value}}
 }
 
-func (s *storeState) expireListWaiter(result chan reply) {
-	// A missing waiter has already received its result from a push or immediate pop.
-	index := slices.IndexFunc(s.blocked, func(waiter command) bool {
+func expireWaiter(waiters []command, result chan reply) []command {
+	// A missing waiter has already received its result.
+	index := slices.IndexFunc(waiters, func(waiter command) bool {
 		return waiter.reply == result
 	})
 	if index >= 0 {
-		s.blocked = slices.Delete(s.blocked, index, index+1)
+		waiters = slices.Delete(waiters, index, index+1)
 		result <- reply{}
 	}
+	return waiters
 }
 
 func (s *Store) request(cmd command) reply {
@@ -354,6 +386,10 @@ func (s *Store) XRead(cursors []streamCursor) reply {
 	return s.request(command{kind: cmdXRead, cursors: cursors})
 }
 
+func (s *Store) BlockingXRead(cursors []streamCursor, timeout time.Duration) reply {
+	return s.waitForReply(command{kind: cmdXRead, cursors: cursors, block: true}, cmdXReadTimeout, timeout)
+}
+
 func (s *Store) RPush(key string, values ...string) int {
 	return s.request(command{kind: cmdRPush, key: key, values: values}).length
 }
@@ -376,10 +412,14 @@ func (s *Store) LPop(key string, count int) ([]string, bool) {
 }
 
 func (s *Store) BLPop(keys []string, timeout time.Duration) []string {
-	result := make(chan reply, 1)
-	s.cmds <- command{kind: cmdBLPop, keys: keys, reply: result}
+	return s.waitForReply(command{kind: cmdBLPop, keys: keys}, cmdBLPopTimeout, timeout).values
+}
+
+func (s *Store) waitForReply(cmd command, timeoutKind cmdKind, timeout time.Duration) reply {
+	cmd.reply = make(chan reply, 1)
+	s.cmds <- cmd
 	if timeout == 0 {
-		return (<-result).values
+		return <-cmd.reply
 	}
 
 	// Only this client's handler waits on the timer. The store keeps serving
@@ -387,10 +427,10 @@ func (s *Store) BLPop(keys []string, timeout time.Duration) []string {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case r := <-result:
-		return r.values
+	case r := <-cmd.reply:
+		return r
 	case <-timer.C:
-		s.cmds <- command{kind: cmdBLPopTimeout, reply: result}
+		s.cmds <- command{kind: timeoutKind, reply: cmd.reply}
 	}
-	return (<-result).values
+	return <-cmd.reply
 }

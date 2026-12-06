@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const streamWrongType = "WRONGTYPE Operation against a key holding the wrong kind of value"
@@ -114,16 +115,32 @@ func handleXRange(w io.Writer, store *Store, args []string) {
 }
 
 func handleXRead(w io.Writer, store *Store, args []string) {
-	if len(args) < 4 || len(args)%2 != 0 {
+	options := args[1:]
+	block := len(options) > 0 && strings.EqualFold(options[0], "block")
+	var timeout time.Duration
+	if block {
+		if len(options) < 2 {
+			writeArgumentError(w, "xread")
+			return
+		}
+		milliseconds, err := strconv.ParseInt(options[1], 10, 64)
+		if err != nil || milliseconds < 0 || milliseconds > int64(math.MaxInt64/time.Millisecond) {
+			writeError(w, "invalid XREAD timeout")
+			return
+		}
+		timeout = time.Duration(milliseconds) * time.Millisecond
+		options = options[2:]
+	}
+	if len(options) < 3 || len(options)%2 == 0 {
 		writeArgumentError(w, "xread")
 		return
 	}
-	if !strings.EqualFold(args[1], "streams") {
+	if !strings.EqualFold(options[0], "streams") {
 		writeError(w, "syntax error")
 		return
 	}
-	count := (len(args) - 2) / 2
-	keys, ids := args[2:2+count], args[2+count:]
+	count := (len(options) - 1) / 2
+	keys, ids := options[1:1+count], options[1+count:]
 	cursors := make([]streamCursor, count)
 	for i, key := range keys {
 		after, ok := parseStreamRangeBound(ids[i], 0)
@@ -133,7 +150,12 @@ func handleXRead(w io.Writer, store *Store, args []string) {
 		}
 		cursors[i] = streamCursor{key: key, after: after}
 	}
-	result := store.XRead(cursors)
+	var result reply
+	if block {
+		result = store.BlockingXRead(cursors, timeout)
+	} else {
+		result = store.XRead(cursors)
+	}
 	if result.err != "" {
 		_, _ = io.WriteString(w, "-"+result.err+"\r\n")
 		return
