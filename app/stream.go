@@ -101,3 +101,36 @@ func handleXRange(w io.Writer, store *Store, args []string) {
 	}
 	writeStreamEntries(w, result.entries)
 }
+
+func handleXRead(w io.Writer, store *Store, args []string) {
+	if len(args) != 4 {
+		writeArgumentError(w, "xread")
+		return
+	}
+	if !strings.EqualFold(args[1], "streams") {
+		writeError(w, "syntax error")
+		return
+	}
+	key := args[2]
+	cursor := args[3]
+	after, ok := parseStreamRangeBound(cursor, 0)
+	if !ok || cursor == "-" || cursor == "+" {
+		writeError(w, "Invalid stream ID specified as stream command argument")
+		return
+	}
+	result := store.XRead(key, after)
+	if result.err != "" {
+		_, _ = io.WriteString(w, "-"+result.err+"\r\n")
+		return
+	}
+	if len(result.entries) == 0 {
+		_, _ = io.WriteString(w, "*-1\r\n")
+		return
+	}
+
+	var response strings.Builder
+	response.WriteString("*1\r\n*2\r\n")
+	writeBulkString(&response, key)
+	writeStreamEntries(&response, result.entries)
+	_, _ = io.WriteString(w, response.String())
+}

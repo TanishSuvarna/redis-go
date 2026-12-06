@@ -15,6 +15,7 @@ const (
 	cmdType
 	cmdXAdd
 	cmdXRange
+	cmdXRead
 	cmdRPush
 	cmdLRange
 	cmdLPush
@@ -116,7 +117,10 @@ func (s *storeState) execute(cmd command) {
 	case cmdXAdd:
 		cmd.reply <- s.appendStream(cmd)
 	case cmdXRange:
-		cmd.reply <- s.readStreamRange(cmd.key, cmd.startID, cmd.endID)
+		cmd.reply <- s.readStreamRange(cmd.key, cmd.startID, cmd.endID, false)
+	case cmdXRead:
+		end := streamID{milliseconds: math.MaxUint64, sequence: math.MaxUint64}
+		cmd.reply <- s.readStreamRange(cmd.key, cmd.startID, end, true)
 	case cmdRPush:
 		s.lists[cmd.key] = append(s.lists[cmd.key], cmd.values...)
 		s.finishPush(cmd)
@@ -200,13 +204,17 @@ func (s *storeState) appendStream(cmd command) reply {
 	return reply{val: id.String()}
 }
 
-func (s *storeState) readStreamRange(key string, start, end streamID) reply {
+func (s *storeState) readStreamRange(key string, start, end streamID, exclusiveStart bool) reply {
 	if _, ok := s.liveString(key); ok || len(s.lists[key]) > 0 {
 		return reply{err: streamWrongType}
 	}
 	entries := s.streams[key]
 	first := sort.Search(len(entries), func(i int) bool {
-		return !start.after(entries[i].id)
+		id := entries[i].id
+		if exclusiveStart {
+			return id.after(start)
+		}
+		return !start.after(id)
 	})
 	pastEnd := sort.Search(len(entries), func(i int) bool {
 		return entries[i].id.after(end)
@@ -324,6 +332,10 @@ func (s *Store) XAdd(key string, id streamID, mode streamIDMode, fields []string
 
 func (s *Store) XRange(key string, start, end streamID) reply {
 	return s.request(command{kind: cmdXRange, key: key, startID: start, endID: end})
+}
+
+func (s *Store) XRead(key string, after streamID) reply {
+	return s.request(command{kind: cmdXRead, key: key, startID: after})
 }
 
 func (s *Store) RPush(key string, values ...string) int {
