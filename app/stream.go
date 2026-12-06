@@ -69,6 +69,12 @@ func handleXAdd(w io.Writer, store *Store, args []string) {
 }
 
 func parseStreamRangeBound(value string, defaultSequence uint64) (streamID, bool) {
+	switch value {
+	case "-":
+		return streamID{}, true
+	case "+":
+		return streamID{milliseconds: math.MaxUint64, sequence: math.MaxUint64}, true
+	}
 	if !strings.Contains(value, "-") {
 		milliseconds, err := strconv.ParseUint(value, 10, 64)
 		return streamID{milliseconds: milliseconds, sequence: defaultSequence}, err == nil
