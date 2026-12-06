@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"slices"
 	"time"
 )
@@ -40,17 +41,18 @@ type streamEntry struct {
 }
 
 type command struct {
-	kind   cmdKind
-	key    string
-	val    string
-	id     streamID
-	values []string
-	keys   []string
-	start  int
-	stop   int
-	count  int
-	ttl    time.Duration
-	reply  chan reply
+	kind         cmdKind
+	key          string
+	val          string
+	id           streamID
+	autoSequence bool
+	values       []string
+	keys         []string
+	start        int
+	stop         int
+	count        int
+	ttl          time.Duration
+	reply        chan reply
 }
 
 // Store serializes access to the in-memory data through its command channel.
@@ -158,14 +160,30 @@ func (s *storeState) appendStream(cmd command) reply {
 		return reply{err: "WRONGTYPE Operation against a key holding the wrong kind of value"}
 	}
 	entries := s.streams[cmd.key]
-	if cmd.id == (streamID{}) {
+	var last streamID
+	if len(entries) > 0 {
+		last = entries[len(entries)-1].id
+	}
+	id := cmd.id
+	if cmd.autoSequence {
+		switch {
+		case id.milliseconds == last.milliseconds:
+			id.sequence = last.sequence
+			if last.sequence < math.MaxUint64 {
+				id.sequence++
+			}
+		case id.milliseconds == 0:
+			id.sequence = 1
+		}
+	}
+	if id == (streamID{}) {
 		return reply{err: "ERR The ID specified in XADD must be greater than 0-0"}
 	}
-	if len(entries) > 0 && !cmd.id.after(entries[len(entries)-1].id) {
+	if !id.after(last) {
 		return reply{err: "ERR The ID specified in XADD is equal or smaller than the target stream top item"}
 	}
-	s.streams[cmd.key] = append(entries, streamEntry{id: cmd.id, fields: slices.Clone(cmd.values)})
-	return reply{val: cmd.id.String()}
+	s.streams[cmd.key] = append(entries, streamEntry{id: id, fields: slices.Clone(cmd.values)})
+	return reply{val: id.String()}
 }
 
 func (s *storeState) expireStrings(now time.Time) {
@@ -268,8 +286,8 @@ func (s *Store) Type(key string) string {
 	return s.request(command{kind: cmdType, key: key}).val
 }
 
-func (s *Store) XAdd(key string, id streamID, fields []string) reply {
-	return s.request(command{kind: cmdXAdd, key: key, id: id, values: fields})
+func (s *Store) XAdd(key string, id streamID, autoSequence bool, fields []string) reply {
+	return s.request(command{kind: cmdXAdd, key: key, id: id, autoSequence: autoSequence, values: fields})
 }
 
 func (s *Store) RPush(key string, values ...string) int {

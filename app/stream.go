@@ -11,14 +11,20 @@ type streamID struct {
 	sequence     uint64
 }
 
-func parseStreamID(value string) (streamID, bool) {
+func parseStreamID(value string) (id streamID, autoSequence bool, ok bool) {
 	milliseconds, sequence, found := strings.Cut(value, "-")
 	if !found {
-		return streamID{}, false
+		return streamID{}, false, false
 	}
-	ms, msErr := strconv.ParseUint(milliseconds, 10, 64)
-	seq, seqErr := strconv.ParseUint(sequence, 10, 64)
-	return streamID{milliseconds: ms, sequence: seq}, msErr == nil && seqErr == nil
+	ms, err := strconv.ParseUint(milliseconds, 10, 64)
+	if err != nil {
+		return streamID{}, false, false
+	}
+	if sequence == "*" {
+		return streamID{milliseconds: ms}, true, true
+	}
+	seq, err := strconv.ParseUint(sequence, 10, 64)
+	return streamID{milliseconds: ms, sequence: seq}, false, err == nil
 }
 
 func (id streamID) after(other streamID) bool {
@@ -35,12 +41,12 @@ func handleXAdd(w io.Writer, store *Store, args []string) {
 		writeArgumentError(w, "xadd")
 		return
 	}
-	id, ok := parseStreamID(args[2])
+	id, autoSequence, ok := parseStreamID(args[2])
 	if !ok {
 		_, _ = io.WriteString(w, "-ERR Invalid stream ID specified as stream command argument\r\n")
 		return
 	}
-	result := store.XAdd(args[1], id, args[3:])
+	result := store.XAdd(args[1], id, autoSequence, args[3:])
 	if result.err != "" {
 		_, _ = io.WriteString(w, "-"+result.err+"\r\n")
 		return

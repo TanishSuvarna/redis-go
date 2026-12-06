@@ -19,7 +19,7 @@ You can also run `./your_program.sh` from a Unix shell.
 | Connection | `PING`, `ECHO` |
 | Strings | `SET` with optional `EX` or `PX`, `GET` |
 | Key inspection | `TYPE` returns `string`, `stream`, or `none`. |
-| Streams | `XADD` creates or appends to a stream using an explicit entry ID greater than both `0-0` and the stream's latest ID. |
+| Streams | `XADD` creates or appends to a stream using an explicit entry ID or `milliseconds-*` to generate the sequence number. IDs must increase within each stream. |
 | Lists | `LPUSH`, `RPUSH`, `LRANGE`, `LLEN`, `LPOP` with optional count |
 | Blocking list reads | `BLPOP` with one or more keys and a timeout in seconds. Zero waits indefinitely. |
 
