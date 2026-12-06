@@ -11,6 +11,7 @@ const (
 	cmdSet cmdKind = iota
 	cmdGet
 	cmdType
+	cmdXAdd
 	cmdRPush
 	cmdLRange
 	cmdLPush
@@ -30,12 +31,19 @@ type reply struct {
 	length int
 	values []string
 	ok     bool
+	err    string
+}
+
+type streamEntry struct {
+	id     streamID
+	fields []string
 }
 
 type command struct {
 	kind   cmdKind
 	key    string
 	val    string
+	id     streamID
 	values []string
 	keys   []string
 	start  int
@@ -54,6 +62,7 @@ type Store struct {
 type storeState struct {
 	strings map[string]entry
 	lists   map[string][]string
+	streams map[string][]streamEntry
 	blocked []command
 }
 
@@ -67,6 +76,7 @@ func (s *Store) loop(cleanupInterval time.Duration) {
 	state := storeState{
 		strings: make(map[string]entry),
 		lists:   make(map[string][]string),
+		streams: make(map[string][]streamEntry),
 	}
 	ticker := time.NewTicker(cleanupInterval)
 	defer ticker.Stop()
@@ -88,6 +98,7 @@ func (s *storeState) execute(cmd command) {
 		if cmd.ttl > 0 {
 			item.expiresAt = time.Now().Add(cmd.ttl)
 		}
+		delete(s.streams, cmd.key)
 		s.strings[cmd.key] = item
 		cmd.reply <- reply{ok: true}
 	case cmdGet:
@@ -95,6 +106,8 @@ func (s *storeState) execute(cmd command) {
 		cmd.reply <- reply{val: item.val, ok: ok}
 	case cmdType:
 		cmd.reply <- reply{val: s.keyType(cmd.key)}
+	case cmdXAdd:
+		cmd.reply <- s.appendStream(cmd)
 	case cmdRPush:
 		s.lists[cmd.key] = append(s.lists[cmd.key], cmd.values...)
 		s.finishPush(cmd)
@@ -134,7 +147,25 @@ func (s *storeState) keyType(key string) string {
 	if _, ok := s.liveString(key); ok {
 		return "string"
 	}
+	if _, ok := s.streams[key]; ok {
+		return "stream"
+	}
 	return "none"
+}
+
+func (s *storeState) appendStream(cmd command) reply {
+	if _, ok := s.liveString(cmd.key); ok || len(s.lists[cmd.key]) > 0 {
+		return reply{err: "WRONGTYPE Operation against a key holding the wrong kind of value"}
+	}
+	entries := s.streams[cmd.key]
+	if cmd.id == (streamID{}) {
+		return reply{err: "ERR The ID specified in XADD must be greater than 0-0"}
+	}
+	if len(entries) > 0 && !cmd.id.after(entries[len(entries)-1].id) {
+		return reply{err: "ERR The ID specified in XADD is equal or smaller than the target stream top item"}
+	}
+	s.streams[cmd.key] = append(entries, streamEntry{id: cmd.id, fields: slices.Clone(cmd.values)})
+	return reply{val: cmd.id.String()}
 }
 
 func (s *storeState) expireStrings(now time.Time) {
@@ -235,6 +266,10 @@ func (s *Store) Get(key string) (string, bool) {
 
 func (s *Store) Type(key string) string {
 	return s.request(command{kind: cmdType, key: key}).val
+}
+
+func (s *Store) XAdd(key string, id streamID, fields []string) reply {
+	return s.request(command{kind: cmdXAdd, key: key, id: id, values: fields})
 }
 
 func (s *Store) RPush(key string, values ...string) int {
