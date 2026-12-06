@@ -35,6 +35,7 @@ type reply struct {
 	length  int
 	values  []string
 	entries []streamEntry
+	streams []streamRead
 	ok      bool
 	err     string
 }
@@ -52,6 +53,7 @@ type command struct {
 	idMode  streamIDMode
 	startID streamID
 	endID   streamID
+	cursors []streamCursor
 	values  []string
 	keys    []string
 	start   int
@@ -119,8 +121,7 @@ func (s *storeState) execute(cmd command) {
 	case cmdXRange:
 		cmd.reply <- s.readStreamRange(cmd.key, cmd.startID, cmd.endID, false)
 	case cmdXRead:
-		end := streamID{milliseconds: math.MaxUint64, sequence: math.MaxUint64}
-		cmd.reply <- s.readStreamRange(cmd.key, cmd.startID, end, true)
+		cmd.reply <- s.readStreams(cmd.cursors)
 	case cmdRPush:
 		s.lists[cmd.key] = append(s.lists[cmd.key], cmd.values...)
 		s.finishPush(cmd)
@@ -224,6 +225,21 @@ func (s *storeState) readStreamRange(key string, start, end streamID, exclusiveS
 	}
 	// Field slices are copied on insertion and immutable thereafter.
 	return reply{entries: slices.Clone(entries[first:pastEnd])}
+}
+
+func (s *storeState) readStreams(cursors []streamCursor) reply {
+	end := streamID{milliseconds: math.MaxUint64, sequence: math.MaxUint64}
+	var streams []streamRead
+	for _, cursor := range cursors {
+		result := s.readStreamRange(cursor.key, cursor.after, end, true)
+		if result.err != "" {
+			return result
+		}
+		if len(result.entries) > 0 {
+			streams = append(streams, streamRead{key: cursor.key, entries: result.entries})
+		}
+	}
+	return reply{streams: streams}
 }
 
 func (s *storeState) expireStrings(now time.Time) {
@@ -334,8 +350,8 @@ func (s *Store) XRange(key string, start, end streamID) reply {
 	return s.request(command{kind: cmdXRange, key: key, startID: start, endID: end})
 }
 
-func (s *Store) XRead(key string, after streamID) reply {
-	return s.request(command{kind: cmdXRead, key: key, startID: after})
+func (s *Store) XRead(cursors []streamCursor) reply {
+	return s.request(command{kind: cmdXRead, cursors: cursors})
 }
 
 func (s *Store) RPush(key string, values ...string) int {

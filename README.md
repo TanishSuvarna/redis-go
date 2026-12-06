@@ -19,7 +19,7 @@ You can also run `./your_program.sh` from a Unix shell.
 | Connection | `PING`, `ECHO` |
 | Strings | `SET` with optional `EX` or `PX`, `GET` |
 | Key inspection | `TYPE` returns `string`, `stream`, or `none`. |
-| Streams | `XADD` accepts explicit or generated IDs. `XRANGE` reads entries between inclusive bounds, including `-` and `+`. `XREAD STREAMS key id` reads entries strictly after the given ID from one stream. |
+| Streams | `XADD` accepts explicit or generated IDs. `XRANGE` reads entries between inclusive bounds, including `-` and `+`. `XREAD STREAMS key [key ...] id [id ...]` reads entries strictly after each stream's corresponding ID. |
 | Lists | `LPUSH`, `RPUSH`, `LRANGE`, `LLEN`, `LPOP` with optional count |
 | Blocking list reads | `BLPOP` with one or more keys and a timeout in seconds. Zero waits indefinitely. |
 

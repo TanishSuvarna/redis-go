@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"math"
 	"strconv"
@@ -12,6 +13,16 @@ const streamWrongType = "WRONGTYPE Operation against a key holding the wrong kin
 type streamID struct {
 	milliseconds uint64
 	sequence     uint64
+}
+
+type streamCursor struct {
+	key   string
+	after streamID
+}
+
+type streamRead struct {
+	key     string
+	entries []streamEntry
 }
 
 type streamIDMode int
@@ -103,7 +114,7 @@ func handleXRange(w io.Writer, store *Store, args []string) {
 }
 
 func handleXRead(w io.Writer, store *Store, args []string) {
-	if len(args) != 4 {
+	if len(args) < 4 || len(args)%2 != 0 {
 		writeArgumentError(w, "xread")
 		return
 	}
@@ -111,26 +122,33 @@ func handleXRead(w io.Writer, store *Store, args []string) {
 		writeError(w, "syntax error")
 		return
 	}
-	key := args[2]
-	cursor := args[3]
-	after, ok := parseStreamRangeBound(cursor, 0)
-	if !ok || cursor == "-" || cursor == "+" {
-		writeError(w, "Invalid stream ID specified as stream command argument")
-		return
+	count := (len(args) - 2) / 2
+	keys, ids := args[2:2+count], args[2+count:]
+	cursors := make([]streamCursor, count)
+	for i, key := range keys {
+		after, ok := parseStreamRangeBound(ids[i], 0)
+		if !ok || ids[i] == "-" || ids[i] == "+" {
+			writeError(w, "Invalid stream ID specified as stream command argument")
+			return
+		}
+		cursors[i] = streamCursor{key: key, after: after}
 	}
-	result := store.XRead(key, after)
+	result := store.XRead(cursors)
 	if result.err != "" {
 		_, _ = io.WriteString(w, "-"+result.err+"\r\n")
 		return
 	}
-	if len(result.entries) == 0 {
+	if len(result.streams) == 0 {
 		_, _ = io.WriteString(w, "*-1\r\n")
 		return
 	}
 
 	var response strings.Builder
-	response.WriteString("*1\r\n*2\r\n")
-	writeBulkString(&response, key)
-	writeStreamEntries(&response, result.entries)
+	_, _ = fmt.Fprintf(&response, "*%d\r\n", len(result.streams))
+	for _, stream := range result.streams {
+		response.WriteString("*2\r\n")
+		writeBulkString(&response, stream.key)
+		writeStreamEntries(&response, stream.entries)
+	}
 	_, _ = io.WriteString(w, response.String())
 }
