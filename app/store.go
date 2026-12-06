@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"slices"
+	"sort"
 	"time"
 )
 
@@ -13,6 +14,7 @@ const (
 	cmdGet
 	cmdType
 	cmdXAdd
+	cmdXRange
 	cmdRPush
 	cmdLRange
 	cmdLPush
@@ -28,11 +30,12 @@ type entry struct {
 }
 
 type reply struct {
-	val    string
-	length int
-	values []string
-	ok     bool
-	err    string
+	val     string
+	length  int
+	values  []string
+	entries []streamEntry
+	ok      bool
+	err     string
 }
 
 type streamEntry struct {
@@ -41,18 +44,20 @@ type streamEntry struct {
 }
 
 type command struct {
-	kind   cmdKind
-	key    string
-	val    string
-	id     streamID
-	idMode streamIDMode
-	values []string
-	keys   []string
-	start  int
-	stop   int
-	count  int
-	ttl    time.Duration
-	reply  chan reply
+	kind    cmdKind
+	key     string
+	val     string
+	id      streamID
+	idMode  streamIDMode
+	startID streamID
+	endID   streamID
+	values  []string
+	keys    []string
+	start   int
+	stop    int
+	count   int
+	ttl     time.Duration
+	reply   chan reply
 }
 
 // Store serializes access to the in-memory data through its command channel.
@@ -110,6 +115,8 @@ func (s *storeState) execute(cmd command) {
 		cmd.reply <- reply{val: s.keyType(cmd.key)}
 	case cmdXAdd:
 		cmd.reply <- s.appendStream(cmd)
+	case cmdXRange:
+		cmd.reply <- s.readStreamRange(cmd.key, cmd.startID, cmd.endID)
 	case cmdRPush:
 		s.lists[cmd.key] = append(s.lists[cmd.key], cmd.values...)
 		s.finishPush(cmd)
@@ -157,7 +164,7 @@ func (s *storeState) keyType(key string) string {
 
 func (s *storeState) appendStream(cmd command) reply {
 	if _, ok := s.liveString(cmd.key); ok || len(s.lists[cmd.key]) > 0 {
-		return reply{err: "WRONGTYPE Operation against a key holding the wrong kind of value"}
+		return reply{err: streamWrongType}
 	}
 	entries := s.streams[cmd.key]
 	var last streamID
@@ -191,6 +198,24 @@ func (s *storeState) appendStream(cmd command) reply {
 	}
 	s.streams[cmd.key] = append(entries, streamEntry{id: id, fields: slices.Clone(cmd.values)})
 	return reply{val: id.String()}
+}
+
+func (s *storeState) readStreamRange(key string, start, end streamID) reply {
+	if _, ok := s.liveString(key); ok || len(s.lists[key]) > 0 {
+		return reply{err: streamWrongType}
+	}
+	entries := s.streams[key]
+	first := sort.Search(len(entries), func(i int) bool {
+		return !start.after(entries[i].id)
+	})
+	pastEnd := sort.Search(len(entries), func(i int) bool {
+		return entries[i].id.after(end)
+	})
+	if first >= pastEnd {
+		return reply{}
+	}
+	// Field slices are copied on insertion and immutable thereafter.
+	return reply{entries: slices.Clone(entries[first:pastEnd])}
 }
 
 func (s *storeState) expireStrings(now time.Time) {
@@ -295,6 +320,10 @@ func (s *Store) Type(key string) string {
 
 func (s *Store) XAdd(key string, id streamID, mode streamIDMode, fields []string) reply {
 	return s.request(command{kind: cmdXAdd, key: key, id: id, idMode: mode, values: fields})
+}
+
+func (s *Store) XRange(key string, start, end streamID) reply {
+	return s.request(command{kind: cmdXRange, key: key, startID: start, endID: end})
 }
 
 func (s *Store) RPush(key string, values ...string) int {

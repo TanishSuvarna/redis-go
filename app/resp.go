@@ -81,6 +81,17 @@ func writeArray(w io.Writer, values []string) {
 	_, _ = io.WriteString(w, response.String())
 }
 
+func writeStreamEntries(w io.Writer, entries []streamEntry) {
+	var response strings.Builder
+	_, _ = fmt.Fprintf(&response, "*%d\r\n", len(entries))
+	for _, entry := range entries {
+		response.WriteString("*2\r\n")
+		writeBulkString(&response, entry.id.String())
+		writeArray(&response, entry.fields)
+	}
+	_, _ = io.WriteString(w, response.String())
+}
+
 func writeInteger(w io.Writer, value int) {
 	_, _ = fmt.Fprintf(w, ":%d\r\n", value)
 }

@@ -58,6 +58,8 @@ func executeCommand(w io.Writer, store *Store, args []string) {
 		writeSimpleString(w, store.Type(args[1]))
 	case "xadd":
 		handleXAdd(w, store, args)
+	case "xrange":
+		handleXRange(w, store, args)
 	case "rpush":
 		if len(args) < 3 {
 			writeArgumentError(w, name)

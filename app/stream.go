@@ -2,9 +2,12 @@ package main
 
 import (
 	"io"
+	"math"
 	"strconv"
 	"strings"
 )
+
+const streamWrongType = "WRONGTYPE Operation against a key holding the wrong kind of value"
 
 type streamID struct {
 	milliseconds uint64
@@ -63,4 +66,32 @@ func handleXAdd(w io.Writer, store *Store, args []string) {
 		return
 	}
 	writeBulkString(w, result.val)
+}
+
+func parseStreamRangeBound(value string, defaultSequence uint64) (streamID, bool) {
+	if !strings.Contains(value, "-") {
+		milliseconds, err := strconv.ParseUint(value, 10, 64)
+		return streamID{milliseconds: milliseconds, sequence: defaultSequence}, err == nil
+	}
+	id, mode, ok := parseStreamID(value)
+	return id, ok && mode == explicitID
+}
+
+func handleXRange(w io.Writer, store *Store, args []string) {
+	if len(args) != 4 {
+		writeArgumentError(w, "xrange")
+		return
+	}
+	start, startOK := parseStreamRangeBound(args[2], 0)
+	end, endOK := parseStreamRangeBound(args[3], math.MaxUint64)
+	if !startOK || !endOK {
+		writeError(w, "Invalid stream ID specified as stream command argument")
+		return
+	}
+	result := store.XRange(args[1], start, end)
+	if result.err != "" {
+		_, _ = io.WriteString(w, "-"+result.err+"\r\n")
+		return
+	}
+	writeStreamEntries(w, result.entries)
 }
