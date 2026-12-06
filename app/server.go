@@ -50,6 +50,17 @@ func executeCommand(w io.Writer, store *Store, args []string) {
 		} else {
 			_, _ = io.WriteString(w, "$-1\r\n")
 		}
+	case "incr":
+		if len(args) != 2 {
+			writeArgumentError(w, name)
+			return
+		}
+		result := store.Incr(args[1])
+		if result.err != "" {
+			_, _ = io.WriteString(w, "-"+result.err+"\r\n")
+			return
+		}
+		writeInteger(w, result.integer)
 	case "type":
 		if len(args) != 2 {
 			writeArgumentError(w, name)
@@ -67,13 +78,13 @@ func executeCommand(w io.Writer, store *Store, args []string) {
 			writeArgumentError(w, name)
 			return
 		}
-		writeInteger(w, store.RPush(args[1], args[2:]...))
+		writeInteger(w, int64(store.RPush(args[1], args[2:]...)))
 	case "lpush":
 		if len(args) < 3 {
 			writeArgumentError(w, name)
 			return
 		}
-		writeInteger(w, store.LPush(args[1], args[2:]...))
+		writeInteger(w, int64(store.LPush(args[1], args[2:]...)))
 	case "lrange":
 		handleLRange(w, store, args)
 	case "llen":
@@ -81,7 +92,7 @@ func executeCommand(w io.Writer, store *Store, args []string) {
 			writeArgumentError(w, name)
 			return
 		}
-		writeInteger(w, store.LLen(args[1]))
+		writeInteger(w, int64(store.LLen(args[1])))
 	case "lpop":
 		handleLPop(w, store, args)
 	case "blpop":

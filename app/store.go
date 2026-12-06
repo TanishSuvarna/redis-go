@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 )
 
@@ -12,6 +13,7 @@ type cmdKind int
 const (
 	cmdSet cmdKind = iota
 	cmdGet
+	cmdIncr
 	cmdType
 	cmdXAdd
 	cmdXRange
@@ -33,6 +35,7 @@ type entry struct {
 
 type reply struct {
 	val     string
+	integer int64
 	length  int
 	values  []string
 	entries []streamEntry
@@ -117,6 +120,8 @@ func (s *storeState) execute(cmd command) {
 	case cmdGet:
 		item, ok := s.liveString(cmd.key)
 		cmd.reply <- reply{val: item.val, ok: ok}
+	case cmdIncr:
+		cmd.reply <- s.incrementString(cmd.key)
 	case cmdType:
 		cmd.reply <- reply{val: s.keyType(cmd.key)}
 	case cmdXAdd:
@@ -181,6 +186,27 @@ func (s *storeState) liveString(key string) (entry, bool) {
 	return item, ok
 }
 
+func (s *storeState) incrementString(key string) reply {
+	item, exists := s.liveString(key)
+	var value int64
+	if exists {
+		parsed, err := strconv.ParseInt(item.val, 10, 64)
+		if err != nil || strconv.FormatInt(parsed, 10) != item.val {
+			return reply{err: "ERR value is not an integer or out of range"}
+		}
+		value = parsed
+	} else if len(s.lists[key]) > 0 || len(s.streams[key]) > 0 {
+		return reply{err: wrongTypeError}
+	}
+	if value == math.MaxInt64 {
+		return reply{err: "ERR increment or decrement would overflow"}
+	}
+	value++
+	item.val = strconv.FormatInt(value, 10)
+	s.strings[key] = item
+	return reply{integer: value}
+}
+
 func (s *storeState) keyType(key string) string {
 	if _, ok := s.liveString(key); ok {
 		return "string"
@@ -193,7 +219,7 @@ func (s *storeState) keyType(key string) string {
 
 func (s *storeState) appendStream(cmd command) reply {
 	if _, ok := s.liveString(cmd.key); ok || len(s.lists[cmd.key]) > 0 {
-		return reply{err: streamWrongType}
+		return reply{err: wrongTypeError}
 	}
 	entries := s.streams[cmd.key]
 	var last streamID
@@ -231,7 +257,7 @@ func (s *storeState) appendStream(cmd command) reply {
 
 func (s *storeState) readStreamRange(key string, start, end streamID, exclusiveStart bool) reply {
 	if _, ok := s.liveString(key); ok || len(s.lists[key]) > 0 {
-		return reply{err: streamWrongType}
+		return reply{err: wrongTypeError}
 	}
 	entries := s.streams[key]
 	first := sort.Search(len(entries), func(i int) bool {
@@ -378,6 +404,10 @@ func (s *Store) Set(key, val string, ttl time.Duration) {
 func (s *Store) Get(key string) (string, bool) {
 	r := s.request(command{kind: cmdGet, key: key})
 	return r.val, r.ok
+}
+
+func (s *Store) Incr(key string) reply {
+	return s.request(command{kind: cmdIncr, key: key})
 }
 
 func (s *Store) Type(key string) string {

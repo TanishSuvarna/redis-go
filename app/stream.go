@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-const streamWrongType = "WRONGTYPE Operation against a key holding the wrong kind of value"
-
 type streamID struct {
 	milliseconds uint64
 	sequence     uint64

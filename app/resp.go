@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+const wrongTypeError = "WRONGTYPE Operation against a key holding the wrong kind of value"
+
 func readLine(reader *bufio.Reader) (string, error) {
 	line, err := reader.ReadString('\n')
 	if err != nil {
@@ -92,7 +94,7 @@ func writeStreamEntries(w io.Writer, entries []streamEntry) {
 	_, _ = io.WriteString(w, response.String())
 }
 
-func writeInteger(w io.Writer, value int) {
+func writeInteger(w io.Writer, value int64) {
 	_, _ = fmt.Fprintf(w, ":%d\r\n", value)
 }
 
