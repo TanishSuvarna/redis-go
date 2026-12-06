@@ -17,8 +17,9 @@ type streamID struct {
 }
 
 type streamCursor struct {
-	key   string
-	after streamID
+	key         string
+	after       streamID
+	startAtTail bool
 }
 
 type streamRead struct {
@@ -143,6 +144,10 @@ func handleXRead(w io.Writer, store *Store, args []string) {
 	keys, ids := options[1:1+count], options[1+count:]
 	cursors := make([]streamCursor, count)
 	for i, key := range keys {
+		if block && ids[i] == "$" {
+			cursors[i] = streamCursor{key: key, startAtTail: true}
+			continue
+		}
 		after, ok := parseStreamRangeBound(ids[i], 0)
 		if !ok || ids[i] == "-" || ids[i] == "+" {
 			writeError(w, "Invalid stream ID specified as stream command argument")

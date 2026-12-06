@@ -128,6 +128,16 @@ func (s *storeState) execute(cmd command) {
 	case cmdXRange:
 		cmd.reply <- s.readStreamRange(cmd.key, cmd.startID, cmd.endID, false)
 	case cmdXRead:
+		for i := range cmd.cursors {
+			cursor := &cmd.cursors[i]
+			if cursor.startAtTail {
+				entries := s.streams[cursor.key]
+				if len(entries) > 0 {
+					cursor.after = entries[len(entries)-1].id
+				}
+				cursor.startAtTail = false
+			}
+		}
 		result := s.readStreams(cmd.cursors)
 		if cmd.block && result.err == "" && len(result.streams) == 0 {
 			s.streamWaiters = append(s.streamWaiters, cmd)
@@ -387,7 +397,9 @@ func (s *Store) XRead(cursors []streamCursor) reply {
 }
 
 func (s *Store) BlockingXRead(cursors []streamCursor, timeout time.Duration) reply {
-	return s.waitForReply(command{kind: cmdXRead, cursors: cursors, block: true}, cmdXReadTimeout, timeout)
+	// The store resolves "$" by updating its own copy of the cursors.
+	cmd := command{kind: cmdXRead, cursors: slices.Clone(cursors), block: true}
+	return s.waitForReply(cmd, cmdXReadTimeout, timeout)
 }
 
 func (s *Store) RPush(key string, values ...string) int {
