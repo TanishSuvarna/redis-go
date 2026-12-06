@@ -41,18 +41,18 @@ type streamEntry struct {
 }
 
 type command struct {
-	kind         cmdKind
-	key          string
-	val          string
-	id           streamID
-	autoSequence bool
-	values       []string
-	keys         []string
-	start        int
-	stop         int
-	count        int
-	ttl          time.Duration
-	reply        chan reply
+	kind   cmdKind
+	key    string
+	val    string
+	id     streamID
+	idMode streamIDMode
+	values []string
+	keys   []string
+	start  int
+	stop   int
+	count  int
+	ttl    time.Duration
+	reply  chan reply
 }
 
 // Store serializes access to the in-memory data through its command channel.
@@ -165,8 +165,15 @@ func (s *storeState) appendStream(cmd command) reply {
 		last = entries[len(entries)-1].id
 	}
 	id := cmd.id
-	if cmd.autoSequence {
+	if cmd.idMode == generateFullID {
+		// The clock can move backward, or the client can supply a future ID.
+		id.milliseconds = max(uint64(max(time.Now().UnixMilli(), 0)), last.milliseconds)
+	}
+	if cmd.idMode != explicitID {
 		switch {
+		case cmd.idMode == generateFullID && id.milliseconds == last.milliseconds &&
+			last.sequence == math.MaxUint64 && last.milliseconds < math.MaxUint64:
+			id.milliseconds++
 		case id.milliseconds == last.milliseconds:
 			id.sequence = last.sequence
 			if last.sequence < math.MaxUint64 {
@@ -286,8 +293,8 @@ func (s *Store) Type(key string) string {
 	return s.request(command{kind: cmdType, key: key}).val
 }
 
-func (s *Store) XAdd(key string, id streamID, autoSequence bool, fields []string) reply {
-	return s.request(command{kind: cmdXAdd, key: key, id: id, autoSequence: autoSequence, values: fields})
+func (s *Store) XAdd(key string, id streamID, mode streamIDMode, fields []string) reply {
+	return s.request(command{kind: cmdXAdd, key: key, id: id, idMode: mode, values: fields})
 }
 
 func (s *Store) RPush(key string, values ...string) int {
